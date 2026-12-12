@@ -1,0 +1,34 @@
+# WIT (WebAssembly Interface Types): highlighting from a Tree-sitter grammar
+# compiled to WebAssembly. No code. See Flareite's docs/extensions.md#languages.
+id = "flareite.wit"
+name = "WIT"
+version = "1.0.0"
+description = "WIT (WebAssembly Interface Types) highlighting, folding, and Go to Symbol."
+author = "Flareite"
+icon = "icon.svg"
+api_version = "2"
+
+[engines]
+flareite = ">=0.1.0"
+
+[[languages]]
+id = "wit"
+name = "WIT"
+file_extensions = ["wit"]
+grammar = "grammars/tree-sitter-wit.wasm"
+highlights = "queries/highlights.scm"
+folds = "queries/folds.scm"
+symbols = "queries/symbols.scm"
+line_comment = "//"
+block_comment = ["/*", "*/"]
+# Brackets and quotes typed in pairs, as in VS Code's language configuration.
+brackets = [["{", "}"], ["(", ")"], ["<", ">"]]
+auto_closing_pairs = [
+  ["{", "}"],
+  ["(", ")"],
+  # Generic types: list<u8>, result<_, error>.
+  { open = "<", close = ">", not_in = ["string", "comment"] },
+  { open = '"', close = '"', not_in = ["string", "comment"] },
+  { open = "/*", close = " */", not_in = ["string"] },
+]
+surrounding_pairs = [["{", "}"], ["(", ")"], ["<", ">"], ['"', '"']]
