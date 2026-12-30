@@ -1,15 +1,31 @@
 # WIT (WebAssembly Interface Types): highlighting from a Tree-sitter grammar
-# compiled to WebAssembly. No code. See Flareite's docs/extensions.md#languages.
+# compiled to WebAssembly, and packages checked as you type with wasm-tools'
+# WIT parser, which also completes and describes names. See Flareite's
+# docs/extensions.md#languages.
 id = "flareite.wit"
 name = "WIT"
-version = "1.0.0"
-description = "WIT (WebAssembly Interface Types) highlighting, folding, and Go to Symbol."
+version = "1.1.0"
+description = "WIT (WebAssembly Interface Types) highlighting, problems as you type, completion, and hover."
 author = "Flareite"
 icon = "icon.svg"
 api_version = "2"
+entrypoint = "target/wasm32-unknown-unknown/release/flareite_wit.wasm"
+activation = ["on-language:wit"]
+events = ["folder-changed"]
 
 [engines]
 flareite = ">=0.1.0"
+
+# documents_read: reading WIT documents to check them. files_read: the other
+# files of their packages, and the packages in deps, which they use.
+[permissions]
+documents_read = true
+files_read = true
+
+[build]
+command = "cargo"
+args = ["build", "--release"]
+watch = ["src", "Cargo.toml"]
 
 [[languages]]
 id = "wit"
@@ -32,3 +48,12 @@ auto_closing_pairs = [
   { open = "/*", close = " */", not_in = ["string"] },
 ]
 surrounding_pairs = [["{", "}"], ["(", ")"], ["<", ">"], ['"', '"']]
+
+[[completion_providers]]
+languages = ["wit"]
+# Types after `:` and `<`, paths after `/`, gates after `@`, a use's names
+# after `{`.
+trigger_characters = [":", "<", "/", "@", "{"]
+
+[[hover_providers]]
+languages = ["wit"]

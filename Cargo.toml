@@ -1,0 +1,25 @@
+[package]
+name = "flareite-wit"
+description = "WIT (WebAssembly Interface Types) for Flareite: problems as you type, completion, and hover, from wasm-tools' WIT parser."
+version = "1.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# The editor's repository, checked out beside this one.
+flareite-extension-api = { path = "../editor/crates/flareite-extension-api" }
+# The WIT parser and resolver wasm-tools and wit-bindgen use. Without its
+# default features: packages encoded as WebAssembly aren't read.
+wit-parser = { version = "0.264.0", default-features = false, features = [
+  "std",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
