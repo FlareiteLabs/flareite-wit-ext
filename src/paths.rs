@@ -12,6 +12,11 @@ pub fn is_windows(path: &str) -> bool {
   path.as_bytes().get(1) == Some(&b':') || path.starts_with("\\\\")
 }
 
+/// Not an untitled document's stand-in name.
+pub fn is_absolute(path: &str) -> bool {
+  path.starts_with('/') || is_windows(path)
+}
+
 /// A key to compare paths by: `/` separators, and on Windows any case.
 pub fn key(path: &str) -> String {
   let path = path.trim_end_matches(['/', '\\']).replace('\\', "/");

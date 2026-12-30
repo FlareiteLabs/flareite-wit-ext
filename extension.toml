@@ -1,11 +1,11 @@
 # WIT (WebAssembly Interface Types): highlighting from a Tree-sitter grammar
 # compiled to WebAssembly, and packages checked as you type with wasm-tools'
-# WIT parser, which also completes and describes names. See Flareite's
+# WIT parser, which also completes, describes, and finds names. See Flareite's
 # docs/extensions.md#languages.
 id = "flareite.wit"
 name = "WIT"
 version = "1.1.0"
-description = "WIT (WebAssembly Interface Types) highlighting, problems as you type, completion, and hover."
+description = "WIT (WebAssembly Interface Types) highlighting, problems as you type, completion, hover, Go to Definition, and Find References."
 author = "Flareite"
 icon = "icon.svg"
 api_version = "2"
@@ -56,4 +56,11 @@ languages = ["wit"]
 trigger_characters = [":", "<", "/", "@", "{"]
 
 [[hover_providers]]
+languages = ["wit"]
+
+# Across the package's files and its dependencies.
+[[definition_providers]]
+languages = ["wit"]
+
+[[reference_providers]]
 languages = ["wit"]

@@ -2,8 +2,9 @@
 //! with its documentation.
 
 use crate::complete::BUILTINS;
-use crate::context::{self, BlockKind};
-use crate::model::{Item, Kind, Member, Model, Package};
+use crate::context;
+use crate::lookup::{self, Found};
+use crate::model::{Item, Member, Model, Package};
 
 fn card(definition: &str, docs: Option<&str>, note: Option<String>) -> String {
   let mut out = format!("```wit\n{definition}\n```");
@@ -39,65 +40,14 @@ fn package_card(package: &Package) -> String {
   )
 }
 
-/// A path (`ns:pkg/name@1.0.0`) under the pointer: the package if it's on
-/// `ns:pkg`, else the interface or world.
-fn path_card(model: &Model, path: &str, at: usize) -> Option<String> {
-  let path = path.trim_end_matches('.');
-  let (package, rest) = path.split_once('/')?;
-  let package_name = package.split('@').next().unwrap_or(package);
-  let found = model.package(package_name)?;
-  if at <= package.len() {
-    return Some(package_card(found));
-  }
-  let name = rest.split('@').next().unwrap_or(rest);
-  let full = format!("{package_name}/{name}");
-  if let Some((_, iface)) = model.interface(&full) {
-    return Some(card(
-      &format!("interface {}", iface.name),
-      iface.docs.as_deref(),
-      Some(format!("In `{}`", found.id())),
-    ));
-  }
-  let (_, world) = model.world(&full)?;
-  Some(card(
-    &format!("world {}", world.name),
-    world.docs.as_deref(),
-    Some(format!("In `{}`", found.id())),
-  ))
-}
-
-/// A type by name: in `scope` first (an interface or world of the main
-/// package), then anywhere.
-fn find_type<'m>(
-  model: &'m Model,
-  scope: Option<(&BlockKind, &str)>,
-  name: &str,
-) -> Option<&'m Item> {
-  let in_scope = match scope {
-    Some((BlockKind::World, world)) => model
-      .world(world)
-      .and_then(|(_, w)| w.types.iter().find(|t| t.name == name)),
-    Some((_, iface)) => model
-      .interface(iface)
-      .and_then(|(_, i)| i.types.iter().find(|t| t.name == name)),
-    None => None,
-  };
-  in_scope.or_else(|| {
-    model.packages.iter().find_map(|p| {
-      p.interfaces
-        .iter()
-        .find_map(|i| i.types.iter().find(|t| t.name == name))
-        .or_else(|| {
-          p.worlds
-            .iter()
-            .find_map(|w| w.types.iter().find(|t| t.name == name))
-        })
-    })
-  })
-}
-
-/// The hover card for byte `offset` of `text`.
-pub fn hover(text: &str, offset: usize, model: Option<&Model>) -> Option<String> {
+/// The hover card for byte `offset` of `text`, which is part of `home` (the
+/// main package if `None`).
+pub fn hover(
+  text: &str,
+  offset: usize,
+  model: Option<&Model>,
+  home: Option<&Package>,
+) -> Option<String> {
   let start = context::run_start(text, offset, context::is_id_char);
   let end = context::run_end(text, offset, context::is_id_char);
   if start == end {
@@ -115,106 +65,22 @@ pub fn hover(text: &str, offset: usize, model: Option<&Model>) -> Option<String>
   }
 
   let model = model?;
-  let path_start = context::run_start(text, start, context::is_path_char);
-  let path_end = context::run_end(text, end, context::is_path_char);
-  let path = &text[path_start..path_end];
-  if path.contains('/') {
-    return path_card(model, path, start - path_start);
-  }
-
   let cursor = context::at(text, start);
-  let followed_by_colon = text[end..].trim_start().starts_with(':');
-  let blocks = &cursor.blocks;
-  let inner = blocks.last();
-
-  // A field, case, or flag in its type's block.
-  if let Some(block) = inner {
-    let members = matches!(
-      block.kind,
-      BlockKind::Record | BlockKind::Variant | BlockKind::Enum | BlockKind::Flags
-    );
-    let statement = context::strip_gates(&cursor.statement);
-    let naming = statement.trim().is_empty() || statement.trim_end().ends_with(',');
-    if members && naming {
-      let scope = cursor.scope().map(|b| (&b.kind, b.name.as_str()));
-      let item = find_type(model, scope, &block.name)?;
-      let member = item.members.iter().find(|m| m.name == word)?;
-      return Some(member_card(member, &item.name));
-    }
-    // A method in its resource's block.
-    if block.kind == BlockKind::Resource && (followed_by_colon || word == "constructor") {
-      let scope = cursor.scope()?;
-      let (_, iface) = model.interface(&scope.name)?;
-      let function = iface.functions.iter().find(|f| {
-        f.resource.as_deref() == Some(block.name.as_str())
-          && (f.name == word || (word == "constructor" && f.kind == Kind::Constructor))
-      })?;
-      return Some(item_card(function));
-    }
-    // A type a use brings in.
-    if let BlockKind::UseList(from) = &block.kind
-      && let Some((_, iface)) = model.interface(from)
-      && let Some(item) = iface.types.iter().find(|t| t.name == word)
-    {
-      return Some(item_card(item));
-    }
-  }
-
-  let scope = cursor.scope();
-  if let Some(scope) = scope {
-    match scope.kind {
-      BlockKind::World => {
-        if let Some((_, world)) = model.world(&scope.name) {
-          // An import or export by name.
-          if followed_by_colon
-            || cursor.statement.trim() == "import"
-            || cursor.statement.trim() == "export"
-          {
-            let item = world
-              .imports
-              .iter()
-              .chain(&world.exports)
-              .find(|i| i.name == word);
-            if let Some(item) = item {
-              return Some(item_card(item));
-            }
-          }
-        }
-      }
-      _ => {
-        if let Some((_, iface)) = model.interface(&scope.name)
-          && followed_by_colon
-          && let Some(function) = iface
-            .functions
-            .iter()
-            .find(|f| f.name == word && f.resource.is_none())
-        {
-          return Some(item_card(function));
-        }
-      }
-    }
-  }
-
-  // The package's own interfaces and worlds, by name.
-  if let Some(main) = model.main() {
-    if let Some(iface) = main.interfaces.iter().find(|i| i.name == word) {
-      return Some(card(
-        &format!("interface {}", iface.name),
-        iface.docs.as_deref(),
-        Some(format!("In `{}`", main.id())),
-      ));
-    }
-    if let Some(world) = main.worlds.iter().find(|w| w.name == word) {
-      return Some(card(
-        &format!("world {}", world.name),
-        world.docs.as_deref(),
-        Some(format!("In `{}`", main.id())),
-      ));
-    }
-  }
-
-  let scope = scope.map(|b| (&b.kind, b.name.as_str()));
-  find_type(model, scope, word).map(item_card)
+  Some(match lookup::find(model, home, text, start..end, &cursor)? {
+    Found::Item(item) => item_card(item),
+    Found::Member(item, member) => member_card(member, &item.name),
+    Found::Interface(package, iface) => card(
+      &format!("interface {}", iface.name),
+      iface.docs.as_deref(),
+      Some(format!("In `{}`", package.id())),
+    ),
+    Found::World(package, world) => card(
+      &format!("world {}", world.name),
+      world.docs.as_deref(),
+      Some(format!("In `{}`", package.id())),
+    ),
+    Found::Package(package) => package_card(package),
+  })
 }
 
 #[cfg(test)]
@@ -268,7 +134,7 @@ world app {
       .unwrap_or_else(|| panic!("{word} #{n}"))
       .0
       + 1;
-    hover(TEXT, offset, Some(model)).unwrap_or_else(|| panic!("no hover on {word} #{n}"))
+    hover(TEXT, offset, Some(model), None).unwrap_or_else(|| panic!("no hover on {word} #{n}"))
   }
 
   #[test]

@@ -2,6 +2,8 @@
 //! is in and the statement typed so far. This works on text that doesn't
 //! parse, as text being typed usually doesn't.
 
+use std::ops::Range;
+
 /// What a `{ ... }` block is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BlockKind {
@@ -227,6 +229,63 @@ pub fn at(text: &str, offset: usize) -> Cursor {
   });
   cursor.statement = statement;
   cursor
+}
+
+/// The names in `text` that `keep` picks (by their text, without a `%`),
+/// each with where it is and the cursor at its start, as `at` reads it. One
+/// pass, for finding every use of a name.
+pub fn tokens(text: &str, keep: impl Fn(&str) -> bool) -> Vec<(Range<usize>, Cursor)> {
+  let mut found = Vec::new();
+  let mut blocks: Vec<Block> = Vec::new();
+  let mut statement = String::new();
+  let mut in_string = false;
+  // The name being read: where it starts, and the statement before it.
+  let mut name: Option<(usize, usize)> = None;
+  let mut end_name = |end: usize, name: &mut Option<(usize, usize)>, statement: &str, blocks: &[Block]| {
+    if let Some((start, before)) = name.take()
+      && keep(text[start..end].trim_start_matches('%'))
+    {
+      found.push((
+        start..end,
+        Cursor {
+          blocks: blocks.to_vec(),
+          statement: statement[..before].to_owned(),
+        },
+      ));
+    }
+  };
+  code_chars(text, |i, c| {
+    if !in_string && is_id_char(c) {
+      if name.is_none() {
+        name = Some((i, statement.len()));
+      }
+      statement.push(c);
+      return;
+    }
+    end_name(i, &mut name, &statement, &blocks);
+    if c == '"' {
+      in_string = !in_string;
+    }
+    match c {
+      '{' if !in_string => {
+        blocks.push(block(&statement));
+        statement.clear();
+      }
+      '}' if !in_string => {
+        blocks.pop();
+        statement.clear();
+      }
+      ';' if !in_string => statement.clear(),
+      c if c.is_whitespace() => {
+        if !statement.ends_with(' ') && !statement.is_empty() {
+          statement.push(' ');
+        }
+      }
+      c => statement.push(c),
+    }
+  });
+  end_name(text.len(), &mut name, &statement, &blocks);
+  found
 }
 
 /// A type declared in the text.

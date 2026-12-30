@@ -13,14 +13,18 @@
 //!   `import`, `export`, and `include`, and the names a `use` can bring in.
 //! - **Hover** ([`hover`]): a name's definition written out as WIT, with its
 //!   documentation, from the package or a dependency.
+//! - **Go to Definition and Find References** ([`lookup`]): where a name is
+//!   defined, in its file or another, and everywhere it's used in the
+//!   package and its dependencies (and in the packages that use it).
 //!
-//! Completion and hover use the last time the package resolved ([`model`]),
-//! so they keep working while what's being typed doesn't parse.
+//! These use the last time the package resolved ([`model`]), so they keep
+//! working while what's being typed doesn't parse.
 
 mod analysis;
 mod complete;
 mod context;
 mod hover;
+mod lookup;
 mod model;
 mod paths;
 
@@ -28,7 +32,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use flareite_extension_api::events::Event;
 use flareite_extension_api::language_features::{
-  CompletionItem, CompletionKind, CompletionRequest, HoverRequest,
+  CompletionItem, CompletionKind, CompletionRequest, HoverRequest, Location, LocationRequest,
 };
 use flareite_extension_api::types::{
   Activation, Diagnostic, DocumentId, DocumentInfo, LogLevel, Position, Range, Severity,
@@ -38,7 +42,8 @@ use flareite_extension_api::{Extension, files, host, register, workspace};
 
 use analysis::{Analysis, Problem, Source, analyze};
 use complete::CandidateKind;
-use model::Model;
+use lookup::Found;
+use model::{Loc, Model};
 
 const LANGUAGE: &str = "wit";
 
@@ -139,8 +144,8 @@ struct Wit {
   /// Folders whose files declare different packages, checked a file at a
   /// time.
   mixed: BTreeSet<String>,
-  /// The last model each group resolved.
-  models: BTreeMap<String, Model>,
+  /// The last model each group resolved, and the group.
+  models: BTreeMap<String, (Group, Model)>,
   /// Files not open that problems were published for, and the group that
   /// found them.
   file_problems: BTreeMap<String, String>,
@@ -371,7 +376,7 @@ impl Wit {
       // A model without the package only fills in for none.
       let complete = model.main().is_some();
       if complete || !self.models.contains_key(&group.key) {
-        self.models.insert(group.key.clone(), model);
+        self.models.insert(group.key.clone(), (group.clone(), model));
       }
     }
 
@@ -531,15 +536,213 @@ impl Wit {
     }
   }
 
-  // ----- Completion and hover -----
+  // ----- Completion, hover, definitions, and references -----
+
+  /// The key of the group whose model a document uses.
+  fn model_key(&mut self, id: DocumentId) -> Option<String> {
+    match self.groups.get(&id) {
+      Some(key) => Some(key.clone()),
+      None => Some(self.group_of(id)?.key),
+    }
+  }
 
   fn model_for(&mut self, id: DocumentId) -> Option<&Model> {
-    let key = match self.groups.get(&id) {
-      Some(key) => key.clone(),
-      None => self.group_of(id)?.key,
-    };
-    self.models.get(&key)
+    let key = self.model_key(id)?;
+    self.models.get(&key).map(|(_, model)| model)
   }
+
+  /// What the name at `at` in a document refers to: where it's defined, and
+  /// the names it may be written as.
+  fn target(&mut self, id: DocumentId, text: &str, at: usize) -> Option<Target> {
+    let path = self.documents.get(&id)?.clone();
+    let key = self.model_key(id)?;
+    let (_, model) = self.models.get(&key)?;
+    let start = context::run_start(text, at, context::is_id_char);
+    let end = context::run_end(text, at, context::is_id_char);
+    if start == end {
+      return None;
+    }
+    let home = path.as_deref().and_then(|p| model.home_of(p));
+    let cursor = context::at(text, start);
+    let found = lookup::find(model, home, text, start..end, &cursor)?;
+    let name = match found {
+      Found::Item(item) => &item.name,
+      Found::Member(_, member) => &member.name,
+      Found::Interface(_, iface) => &iface.name,
+      Found::World(_, world) => &world.name,
+      Found::Package(package) => {
+        return Some(Target::Package {
+          name: package.name.clone(),
+          files: package.files.clone(),
+        });
+      }
+    };
+    Some(Target::Name {
+      loc: found.loc()?.clone(),
+      name: name.clone(),
+    })
+  }
+
+  /// Where a definition is now: `loc` if the name's still there, else where
+  /// the name is nearest it (the package hasn't resolved since an edit).
+  fn now_at(&mut self, loc: &Loc, names: &[&str]) -> Option<Location> {
+    let text = self.text(&loc.path)?;
+    let range = loc.range.start.min(text.len())..loc.range.end.min(text.len());
+    let there = text.get(range.clone()).map(|t| t.trim_start_matches('%'));
+    let range = if there.is_some_and(|t| names.contains(&t)) {
+      range
+    } else {
+      names
+        .iter()
+        .flat_map(|name| words(&text, name))
+        .min_by_key(|r| r.start.abs_diff(loc.range.start))?
+    };
+    Some(location(&loc.path, &text, range))
+  }
+
+  fn definition(&mut self, request: LocationRequest) -> Option<Location> {
+    let (_, text) = document_text(request.document)?;
+    let at = offset(&text, request.position);
+    match self.target(request.document, &text, at)? {
+      Target::Name { loc, name } => {
+        if !paths::is_absolute(&loc.path) {
+          return None;
+        }
+        let original = self.name_at(&loc);
+        let names: Vec<&str> = [name.as_str()].into_iter().chain(original.as_deref()).collect();
+        self.now_at(&loc, &names)
+      }
+      // Its `package` line.
+      Target::Package { name, files } => files.iter().find_map(|path| {
+        let text = self.text(path)?;
+        words(&text, &name)
+          .find(|r| text[..r.start].trim_end().ends_with("package"))
+          .map(|range| location(path, &text, range))
+      }),
+    }
+  }
+
+  /// The name at a definition, as its file has it now.
+  fn name_at(&mut self, loc: &Loc) -> Option<String> {
+    let text = self.text(&loc.path)?;
+    let name = text.get(loc.range.clone())?.trim_start_matches('%');
+    (!name.is_empty() && name.chars().all(context::is_id_char)).then(|| name.to_owned())
+  }
+
+  fn references(&mut self, request: LocationRequest) -> Option<Vec<Location>> {
+    let (_, text) = document_text(request.document)?;
+    let at = offset(&text, request.position);
+    let Target::Name { loc, name } = self.target(request.document, &text, at)? else {
+      return None;
+    };
+    if !paths::is_absolute(&loc.path) {
+      return None;
+    }
+    let key = self.model_key(request.document)?;
+    // Every model that knows where it's defined: its group's, and those of
+    // packages that use that one.
+    let scans: Vec<(String, Vec<String>)> = self
+      .models
+      .iter()
+      .filter(|(k, (_, model))| **k == key || model.home_of(&loc.path).is_some())
+      .map(|(k, (group, _))| {
+        let files = group.main.iter().chain(group.deps.iter().flatten());
+        (k.clone(), files.cloned().collect())
+      })
+      .collect();
+    let mut texts: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for (_, files) in &scans {
+      for path in files {
+        if !texts.contains_key(&paths::key(path))
+          && let Some(text) = self.text(path)
+        {
+          texts.insert(paths::key(path), (path.clone(), text));
+        }
+      }
+    }
+    // The names it may be written as: its own, and what a use renames it to.
+    let mut names: BTreeSet<String> = BTreeSet::from([name]);
+    names.extend(self.name_at(&loc));
+    let originals: Vec<String> = names.iter().cloned().collect();
+    for (_, text) in texts.values() {
+      for original in &originals {
+        names.extend(aliases(text, original));
+      }
+    }
+
+    let mut found: BTreeSet<(String, usize, usize)> = BTreeSet::new();
+    let mut locations = Vec::new();
+    for (k, files) in &scans {
+      let Some((_, model)) = self.models.get(k) else {
+        continue;
+      };
+      for path in files {
+        let Some((path, text)) = texts.get(&paths::key(path)) else {
+          continue;
+        };
+        let home = model.home_of(path);
+        for (range, cursor) in context::tokens(text, |word| names.contains(word)) {
+          let Some(target) = lookup::find(model, home, text, range.clone(), &cursor) else {
+            continue;
+          };
+          if target.loc() == Some(&loc)
+            && found.insert((paths::key(path), range.start, range.end))
+            && locations.len() < MAX_REFERENCES
+          {
+            locations.push(location(path, text, range));
+          }
+        }
+      }
+    }
+    Some(locations)
+  }
+}
+
+/// The most locations Find References gives.
+const MAX_REFERENCES: usize = 10_000;
+
+/// What a name refers to, kept after the model's borrowed.
+enum Target {
+  Name { loc: Loc, name: String },
+  Package { name: String, files: Vec<String> },
+}
+
+fn location(path: &str, text: &str, range: std::ops::Range<usize>) -> Location {
+  Location {
+    path: path.to_owned(),
+    range: Range {
+      start: position(text, range.start),
+      end: position(text, range.end),
+    },
+  }
+}
+
+/// Where `name` is in `text` as a whole name (a `%` before it is allowed).
+fn words<'a>(text: &'a str, name: &'a str) -> impl Iterator<Item = std::ops::Range<usize>> + 'a {
+  text.match_indices(name).filter_map(move |(start, _)| {
+    let end = start + name.len();
+    let before = text[..start].chars().next_back();
+    let after = text[end..].chars().next();
+    let whole = !before.is_some_and(|c| context::is_id_char(c) && c != '%')
+      && !after.is_some_and(context::is_id_char);
+    whole.then_some(start..end)
+  })
+}
+
+/// The names `use x.{name as alias}` gives `name` in `text`.
+fn aliases(text: &str, name: &str) -> Vec<String> {
+  words(text, name)
+    .filter_map(|range| {
+      let rest = text[range.end..].trim_start().strip_prefix("as")?;
+      if !rest.starts_with(char::is_whitespace) {
+        return None;
+      }
+      let rest = rest.trim_start();
+      let end = rest.find(|c: char| !context::is_id_char(c)).unwrap_or(rest.len());
+      let alias = rest[..end].trim_start_matches('%');
+      (!alias.is_empty()).then(|| alias.to_owned())
+    })
+    .collect()
 }
 
 fn completion_kind(kind: CandidateKind) -> CompletionKind {
@@ -619,8 +822,21 @@ impl Extension for Wit {
       return Ok(None);
     };
     let at = offset(&text, request.position);
+    let path = self.documents.get(&request.document).cloned().flatten();
     let model = self.model_for(request.document);
-    Ok(hover::hover(&text, at, model))
+    let home = model.and_then(|m| m.home_of(path.as_deref()?));
+    Ok(hover::hover(&text, at, model, home))
+  }
+
+  fn provide_definition(&mut self, request: LocationRequest) -> Result<Option<Location>, String> {
+    Ok(self.definition(request))
+  }
+
+  fn provide_references(
+    &mut self,
+    request: LocationRequest,
+  ) -> Result<Option<Vec<Location>>, String> {
+    Ok(self.references(request))
   }
 }
 
@@ -644,5 +860,13 @@ mod tests {
     let d = diagnostic(text, &problem);
     assert_eq!(d.range.start, Position { line: 2, column: 0 });
     assert_eq!(d.range.end, Position { line: 2, column: 1 });
+  }
+
+  #[test]
+  fn finds_whole_names_and_aliases() {
+    let text = "use x.{point as p, %point, points, point-x};\nuse y.{point as\n  %q};";
+    let starts: Vec<usize> = words(text, "point").map(|r| r.start).collect();
+    assert_eq!(starts, [7, 20, 52]);
+    assert_eq!(aliases(text, "point"), ["p", "q"]);
   }
 }

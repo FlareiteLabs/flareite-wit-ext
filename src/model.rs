@@ -1,11 +1,30 @@
 //! What a resolved package and its dependencies define, kept after the
 //! resolve is gone: every interface, world, type, and function, written out
-//! as WIT for hover cards, with their documentation.
+//! as WIT for hover cards, with their documentation and where they're
+//! defined.
+
+use std::ops::Range;
 
 use wit_parser::{
-  Docs, Function, FunctionKind, Handle, InterfaceId, PackageId, Resolve, Type, TypeDefKind, TypeId,
-  TypeOwner, WorldItem, WorldKey,
+  Docs, Function, FunctionKind, Handle, InterfaceId, PackageId, Resolve, Span, Type, TypeDefKind,
+  TypeId, TypeOwner, WorldItem, WorldKey,
 };
+
+use crate::paths;
+
+/// Where a name is defined: its file and the name's bytes in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Loc {
+  pub path: String,
+  pub range: Range<usize>,
+}
+
+fn loc(resolve: &Resolve, span: Span) -> Option<Loc> {
+  resolve.source_map.resolve_span(span).map(|at| Loc {
+    path: at.path.to_owned(),
+    range: at.range,
+  })
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct Model {
@@ -23,6 +42,8 @@ pub struct Package {
   pub main: bool,
   pub interfaces: Vec<Interface>,
   pub worlds: Vec<World>,
+  /// The files its interfaces and worlds are in.
+  pub files: Vec<String>,
 }
 
 impl Package {
@@ -47,6 +68,7 @@ impl Package {
 pub struct Interface {
   pub name: String,
   pub docs: Option<String>,
+  pub loc: Option<Loc>,
   pub types: Vec<Item>,
   pub functions: Vec<Item>,
 }
@@ -55,6 +77,7 @@ pub struct Interface {
 pub struct World {
   pub name: String,
   pub docs: Option<String>,
+  pub loc: Option<Loc>,
   pub imports: Vec<Item>,
   pub exports: Vec<Item>,
   pub types: Vec<Item>,
@@ -90,6 +113,8 @@ pub struct Item {
   pub members: Vec<Member>,
   /// The resource a method, static function, or constructor is of.
   pub resource: Option<String>,
+  /// Where it's defined; a used type's is the original's.
+  pub loc: Option<Loc>,
 }
 
 #[derive(Debug, Clone)]
@@ -98,6 +123,7 @@ pub struct Member {
   /// `x: u32`, `some(string)`, or `read`.
   pub definition: String,
   pub docs: Option<String>,
+  pub loc: Option<Loc>,
 }
 
 fn docs(docs: &Docs) -> Option<String> {
@@ -256,6 +282,7 @@ fn function_item(resolve: &Resolve, function: &Function) -> Item {
     origin: None,
     members: Vec::new(),
     resource,
+    loc: loc(resolve, function.span),
   }
 }
 
@@ -290,6 +317,7 @@ fn type_item(resolve: &Resolve, id: TypeId, functions: &[&Function]) -> Item {
     origin: None,
     members: Vec::new(),
     resource: None,
+    loc: loc(resolve, def.span),
   };
   let ty = |t: &Type| type_ref(resolve, t);
   match &def.kind {
@@ -320,6 +348,7 @@ fn type_item(resolve: &Resolve, id: TypeId, functions: &[&Function]) -> Item {
           name: f.name.clone(),
           definition: format!("{}: {}", f.name, ty(&f.ty)),
           docs: docs(&f.docs),
+          loc: loc(resolve, f.span),
         })
         .collect();
     }
@@ -335,6 +364,7 @@ fn type_item(resolve: &Resolve, id: TypeId, functions: &[&Function]) -> Item {
             None => c.name.clone(),
           },
           docs: docs(&c.docs),
+          loc: loc(resolve, c.span),
         })
         .collect();
     }
@@ -347,6 +377,7 @@ fn type_item(resolve: &Resolve, id: TypeId, functions: &[&Function]) -> Item {
           name: c.name.clone(),
           definition: c.name.clone(),
           docs: docs(&c.docs),
+          loc: loc(resolve, c.span),
         })
         .collect();
     }
@@ -359,6 +390,7 @@ fn type_item(resolve: &Resolve, id: TypeId, functions: &[&Function]) -> Item {
           name: f.name.clone(),
           definition: f.name.clone(),
           docs: docs(&f.docs),
+          loc: loc(resolve, f.span),
         })
         .collect();
     }
@@ -402,6 +434,7 @@ fn interface(resolve: &Resolve, id: InterfaceId) -> Interface {
   Interface {
     name: iface.name.clone().unwrap_or_default(),
     docs: docs(&iface.docs),
+    loc: loc(resolve, iface.span),
     types: iface
       .types
       .values()
@@ -428,8 +461,16 @@ fn world_items(
         entry.definition = format!("{keyword} {}", entry.definition);
         found.push(entry);
       }
-      WorldItem::Interface { id, docs: own, .. } => {
+      WorldItem::Interface {
+        id, docs: own, span, ..
+      } => {
         let iface = &resolve.interfaces[*id];
+        // Where the interface is: an inline one's is the import's or
+        // export's name.
+        let at = match resolve.id_of(*id) {
+          Some(_) => loc(resolve, iface.span),
+          None => loc(resolve, *span),
+        };
         let (name, definition) = match key {
           WorldKey::Name(name) => {
             let target = match resolve.id_of(*id) {
@@ -461,6 +502,7 @@ fn world_items(
           origin: None,
           members: Vec::new(),
           resource: None,
+          loc: at,
         });
       }
       WorldItem::Type { id, .. } => types.push(type_item(resolve, *id, &[])),
@@ -484,6 +526,17 @@ impl Model {
       .into_iter()
       .map(|id| {
         let package = &resolve.packages[id];
+        let mut files: Vec<String> = Vec::new();
+        let spans = package
+          .interfaces
+          .values()
+          .map(|&i| resolve.interfaces[i].span)
+          .chain(package.worlds.values().map(|&w| resolve.worlds[w].span));
+        for at in spans.filter_map(|span| loc(resolve, span)) {
+          if !files.contains(&at.path) {
+            files.push(at.path);
+          }
+        }
         Package {
           name: format!("{}:{}", package.name.namespace, package.name.name),
           version: package.name.version.as_ref().map(|v| v.to_string()),
@@ -505,12 +558,14 @@ impl Model {
               World {
                 name: world.name.clone(),
                 docs: docs(&world.docs),
+                loc: loc(resolve, world.span),
                 imports,
                 exports,
                 types,
               }
             })
             .collect(),
+          files,
         }
       })
       .collect();
@@ -521,44 +576,79 @@ impl Model {
     self.packages.first().filter(|p| p.main)
   }
 
-  /// A package by `namespace:name`.
-  pub fn package(&self, name: &str) -> Option<&Package> {
-    self.packages.iter().find(|p| p.name == name)
+  /// A package by `namespace:name`, of `version` if it's given.
+  pub fn package(&self, name: &str, version: Option<&str>) -> Option<&Package> {
+    let named = |p: &&Package| p.name == name;
+    match version {
+      Some(version) => self
+        .packages
+        .iter()
+        .filter(named)
+        .find(|p| p.version.as_deref() == Some(version))
+        .or_else(|| self.packages.iter().find(named)),
+      None => self.packages.iter().find(named),
+    }
   }
 
-  /// An interface of the main package by name, or of a package by its path
-  /// (`ns:pkg/name`, with or without a version).
-  pub fn interface(&self, path: &str) -> Option<(&Package, &Interface)> {
-    let path = path.split('@').next().unwrap_or(path);
+  /// The package `path`'s file is part of.
+  pub fn home_of(&self, path: &str) -> Option<&Package> {
+    self
+      .packages
+      .iter()
+      .find(|p| p.files.iter().any(|f| paths::same(f, path)))
+  }
+
+  /// The package of a path (`ns:pkg/name@1.0.0`) and the name in it; `home`
+  /// (or the main package) for a bare name.
+  fn place<'a, 'p>(
+    &'a self,
+    home: Option<&'a Package>,
+    path: &'p str,
+  ) -> Option<(&'a Package, &'p str)> {
     match path.split_once('/') {
-      Some((package, name)) => {
-        let package = self.package(package)?;
-        let found = package.interfaces.iter().find(|i| i.name == name)?;
-        Some((package, found))
+      Some((package, rest)) => {
+        let (name, version) = match rest.split_once('@') {
+          Some((name, version)) => (name, Some(version)),
+          None => (rest, None),
+        };
+        let package = package.split('@').next().unwrap_or(package);
+        Some((self.package(package, version)?, name))
       }
-      None => {
-        let package = self.main()?;
-        let found = package.interfaces.iter().find(|i| i.name == path)?;
-        Some((package, found))
-      }
+      None => Some((home.or_else(|| self.main())?, path.split('@').next().unwrap_or(path))),
     }
+  }
+
+  /// An interface by its path (`ns:pkg/name`, with or without a version), or
+  /// by name in `home` (or the main package).
+  pub fn interface_in<'a>(
+    &'a self,
+    home: Option<&'a Package>,
+    path: &str,
+  ) -> Option<(&'a Package, &'a Interface)> {
+    let (package, name) = self.place(home, path)?;
+    let found = package.interfaces.iter().find(|i| i.name == name)?;
+    Some((package, found))
+  }
+
+  /// A world, as `interface_in` finds interfaces.
+  pub fn world_in<'a>(
+    &'a self,
+    home: Option<&'a Package>,
+    path: &str,
+  ) -> Option<(&'a Package, &'a World)> {
+    let (package, name) = self.place(home, path)?;
+    let found = package.worlds.iter().find(|w| w.name == name)?;
+    Some((package, found))
+  }
+
+  /// An interface of the main package by name, or of a package by its path.
+  pub fn interface(&self, path: &str) -> Option<(&Package, &Interface)> {
+    self.interface_in(None, path)
   }
 
   /// A world, as `interface` finds interfaces.
   pub fn world(&self, path: &str) -> Option<(&Package, &World)> {
-    let path = path.split('@').next().unwrap_or(path);
-    match path.split_once('/') {
-      Some((package, name)) => {
-        let package = self.package(package)?;
-        let found = package.worlds.iter().find(|w| w.name == name)?;
-        Some((package, found))
-      }
-      None => {
-        let package = self.main()?;
-        let found = package.worlds.iter().find(|w| w.name == path)?;
-        Some((package, found))
-      }
-    }
+    self.world_in(None, path)
   }
 }
 
